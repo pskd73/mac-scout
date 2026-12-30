@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=15.0
 
+VERSION=0.1
 APP="build/Mac Scout.app"
 mkdir -p build
 blood build finder.main -o build/mac-scout
@@ -23,7 +24,7 @@ if [ ! -f build/AppIcon.icns ] || [ icon.swift -nt build/AppIcon.icns ]; then
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/"
 
-cat > "$APP/Contents/Info.plist" <<'P'
+cat > "$APP/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -33,7 +34,7 @@ cat > "$APP/Contents/Info.plist" <<'P'
   <key>CFBundleExecutable</key><string>mac-scout</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSDesktopFolderUsageDescription</key><string>Mac Scout shows files from this folder in your search results.</string>
