@@ -30,7 +30,7 @@ cat > "$ARCHIVE/Info.plist" <<P
     <key>Architectures</key><array><string>arm64</string></array>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleVersion</key><string>$VERSION</string>
     <key>SigningIdentity</key><string>Developer ID Application</string>
     <key>Team</key><string>$TEAM</string>
   </dict>
@@ -57,16 +57,13 @@ xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$TMP/expo
 
 echo "Waiting for notarization..."
 for try in $(seq 1 30); do
-  xcodebuild -exportNotarizedApp -archivePath "$ARCHIVE" -exportPath "$TMP/dmg" >"$TMP/log" 2>&1 && break
+  xcodebuild -exportNotarizedApp -archivePath "$ARCHIVE" -exportPath "$TMP/app" >"$TMP/log" 2>&1 && break
   [ "$try" -lt 30 ] || { cat "$TMP/log" >&2; exit 1; }
   sleep 20
 done
-xcrun stapler validate -q "$TMP/dmg/Mac Scout.app"
-spctl -a -t exec "$TMP/dmg/Mac Scout.app"
+xcrun stapler validate -q "$TMP/app/Mac Scout.app"
+spctl -a -t exec "$TMP/app/Mac Scout.app"
 
-ln -s /Applications "$TMP/dmg/Applications"
-mkdir -p releases
-rm -f "$DMG"
-hdiutil create -quiet -volname "Mac Scout" -srcfolder "$TMP/dmg" -fs HFS+ -format UDZO -imagekey zlib-level=9 "$DMG"
+dmg/build.sh "$TMP/app/Mac Scout.app" "$DMG"
 codesign --force --timestamp --sign "$ID" "$DMG"
 echo "Built $DMG"

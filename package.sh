@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=15.0
 
-VERSION=0.1
+VERSION=0.2
 APP="build/Mac Scout.app"
 mkdir -p build
 blood build finder.main -o build/mac-scout
@@ -35,7 +35,7 @@ cat > "$APP/Contents/Info.plist" <<P
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSDesktopFolderUsageDescription</key><string>Mac Scout shows files from this folder in your search results.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Mac Scout shows files from this folder in your search results.</string>
