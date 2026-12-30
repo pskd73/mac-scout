@@ -1,0 +1,123 @@
+namespace finder
+
+fn with_hits(n: u64) -> State {
+    let s = State { text: "report", view_h: 5.0 * ROW_H, done: true }
+    for i in 0..n { s.hits.push(finder.search.Hit { path: "/f/report${i}.txt", score: 0 }) }
+    s.found = n
+    s
+}
+
+test "typing searches only for the latest text" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Typed { text: "re" }, mut cmds)
+    on(mut s, .Typed { text: "rep" }, mut cmds)
+    on(mut s, .Fire { gen: 1 }, mut cmds)
+    assert s.job == .None
+    on(mut s, .Fire { gen: 2 }, mut cmds)
+    assert s.job is .Search { .. }
+    assert s.busy
+}
+
+test "clearing the text cancels the search and empties the list" {
+    let s = with_hits(3)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Typed { text: "" }, mut cmds)
+    on(mut s, .Fire { gen: s.gen }, mut cmds)
+    assert s.job == .Cancel
+    assert s.hits.is_empty() && !s.busy
+}
+
+test "arrow keys stop at both ends and scroll the list" {
+    let s = with_hits(12)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Move { by: -1 }, mut cmds)
+    assert s.sel == 0 && s.y == 0.0
+    for _i in 0..20u64 { on(mut s, .Move { by: 1 }, mut cmds) }
+    assert s.sel == 11 && s.y == 7.0 * ROW_H
+}
+
+test "the wheel scrolls without passing the end" {
+    let s = with_hits(12)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Wheel { dy: 100.0 }, mut cmds)
+    assert s.y == 100.0
+    on(mut s, .Wheel { dy: 5000.0 }, mut cmds)
+    assert s.y == 7.0 * ROW_H
+}
+
+test "open, show and copy act on the selected file" {
+    let s = with_hits(3)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Press { row: 1, clicks: 1 }, mut cmds)
+    on(mut s, .Reveal, mut cmds)
+    assert s.job == .Reveal { path: "/f/report1.txt" }
+    on(mut s, .Copy, mut cmds)
+    assert s.job == .Copy { path: "/f/report1.txt" }
+}
+
+test "opening with no results does nothing" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Open, mut cmds)
+    assert s.job == .None
+}
+
+test "the blocked notice opens the privacy settings" {
+    let s = State { blocked: true }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Settings, mut cmds)
+    assert s.job == .Settings
+}
+
+/// Sends real input through a window with no screen, the way the Mac delivers it.
+fn send(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input) {
+    w.input_with(mut s, input, draw) { mut s, move msg, move cmds =>
+        on(mut s, move msg, mut cmds)
+        move cmds
+    }
+}
+
+test "wheel and clicks over the list reach it" {
+    let s = with_hits(50)
+    s.view_h = HEIGHT - CHROME_H
+    let w = ui.Scene.open<Msg>(1024, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    send(mut w, mut s, .Wheel { x: 300.0, y: 300.0, dy: 60.0 })
+    assert s.y == 60.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // 106 points into the list, plus 60 scrolled, is the fourth row.
+    send(mut w, mut s, .Down { x: 300.0, y: HEIGHT - 36.0 - s.view_h + 106.0 })
+    assert s.sel == 3
+}
+
+test "clicking the Contents button searches inside files too" {
+    let s = State { text: "rent" }
+    let w = ui.Scene.open<Msg>(1024, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let y = HEIGHT - 18.0
+    for expected in [true, false] {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        send(mut w, mut s, .Down { x: WIDTH - 30.0, y })
+        send(mut w, mut s, .Up { x: WIDTH - 30.0, y })
+        assert s.inside == expected
+        assert s.job is .Search { .. }
+    }
+}
+
+test "resting on the contents button shows its tooltip until the pointer leaves" {
+    let s = with_hits(3)
+    let w = ui.Scene.open<Msg>(1024, WIDTH, HEIGHT)
+    let sh = ui.FakeShell {}
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    send(mut w, mut s, .Move { x: WIDTH - 30.0, y: HEIGHT - 18.0 })
+    assert s.hover && !s.tip
+    on(mut s, .Tip { gen: s.hover_gen }, mut cmds)
+    assert s.tip
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    send(mut w, mut s, .Move { x: 100.0, y: 200.0 })
+    assert !s.hover && !s.tip
+}

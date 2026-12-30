@@ -1,0 +1,153 @@
+/// Search logic with no UI and no processes: builds the Spotlight query and ranks what it returns.
+namespace finder.search
+
+/// Most results kept after ranking.
+pub const KEEP: u64 = 200
+
+/// Shortest query worth running, in bytes. One letter matches most of the disk.
+pub const MIN_QUERY: u64 = 2
+
+@derive(Eq, Show) pub struct Hit {
+    path: str
+    score: i64
+    /// Size in bytes, or `.None` for a folder or a file that can't be read.
+    size: Option<u64> = .None
+}
+
+/// The last part of `path`.
+pub fn name_of(path: str) -> view str {
+    let at: u64 = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()]
+}
+
+/// Everything before the last part of `path`, with the home folder shown as `~`.
+pub fn folder_of(path: str, home: str) -> str {
+    let n = name_of(path).len()
+    let end = path.len() - n
+    if end > 1 { end -= 1 }
+    let dir: view str = path[0..end]
+    if !home.is_empty() && dir.starts_with(home) {
+        let rest: view str = dir[home.len()..dir.len()]
+        if rest.is_empty() || rest.starts_with("/") { return "~${rest}" }
+    }
+    dir.to_owned()
+}
+
+/// Escapes the characters that mean something inside a quoted Spotlight value.
+fn push_escaped(mut out: str, word: str) {
+    for c in word.chars() {
+        let u: u32 = c
+        if u == '"' || u == '\\' || u == '*' || u == '?' || u == '\'' { out.push("\\") }
+        out.push_char(c)
+    }
+}
+
+/// The words of `text`, split at spaces.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(" ") {
+        let t = w.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The Spotlight query for `text`, or `.None` when it's too short. Every word must match a file's
+/// name or, with `inside`, the text in it. Names match anywhere. Words under three letters match
+/// only at the start of a word in the name: anything wider can take Spotlight 10 to 20 seconds.
+pub fn query(text: str, inside: bool) -> Option<str> {
+    if text.trim().len() < MIN_QUERY { return .None }
+    let out: str = ""
+    for w in words(text) {
+        if !out.is_empty() { out.push(" && ") }
+        if w.len() < 3 {
+            out.push("kMDItemFSName == \"")
+            push_escaped(mut out, w)
+            out.push("*\"cdw")
+            continue
+        }
+        if inside { out.push("(") }
+        out.push("kMDItemFSName == \"*")
+        push_escaped(mut out, w)
+        out.push("*\"cd")
+        if inside {
+            out.push(" || kMDItemTextContent == \"")
+            push_escaped(mut out, w)
+            out.push("*\"cdw)")
+        }
+    }
+    .Some(out)
+}
+
+/// True for places people rarely mean: dependencies, caches, hidden and system
+/// folders, and the insides of apps.
+pub fn is_noise(path: str) -> bool {
+    path.contains("/node_modules/") || path.contains("/Library/") || path.contains("/.")
+        || path.starts_with("/System/") || path.starts_with("/usr/")
+        || path.starts_with("/private/") || path.contains("/site-packages/")
+        || path.contains(".app/") || path.contains("/go/pkg/mod/")
+}
+
+/// True when the byte before `at` ends a word.
+fn at_word_start(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let b = s.byte(at - 1)
+    b == ' ' || b == '-' || b == '_' || b == '.' || b == '('
+}
+
+/// How well `path` answers `text`: higher is better. Files under `home` come before others.
+pub fn score(path: str, text: str, home: str) -> i64 {
+    let name = std.text.ascii_lower_str(name_of(path).to_owned())
+    let whole = std.text.ascii_lower_str(text.trim())
+    let total: i64 = 0
+    if name == whole {
+        total += 1000
+    } else if name.starts_with(whole) {
+        // "report.pdf" beats "reporting.pdf" for "report".
+        total += if name.len() > whole.len() && name.byte(whole.len()) == '.' { 900 } else { 600 }
+    }
+    for w in words(whole) {
+        let at = name.find(w) ?? std.u64.MAX
+        if at != std.u64.MAX {
+            total += if at_word_start(name, at) { 200 } else { 80 }
+        }
+    }
+    if name.ends_with(".app") && path.starts_with("/Applications/") { total += 300 }
+    if !home.is_empty() && path.starts_with("${home}/") { total += 250 }
+    if is_noise(path) { total -= 1500 }
+    // Shorter paths first among equals.
+    let len = std.num.min(path.len(), 400)
+    total - (len / 4).to_i64()
+}
+
+/// `n` bytes the way Finder writes it, with 1,000 bytes to a KB.
+pub fn size_text(n: u64) -> str {
+    if n == 1 { return "1 byte" }
+    if n < 1000 { return "$n bytes" }
+    // Round first, so 999,999 bytes is 1 MB and not 1000 KB.
+    let kb = (n + 500) / 1000
+    if kb < 1000 { return "$kb KB" }
+    let tenths = (n + 50_000) / 100_000
+    if tenths < 10_000 {
+        return if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+    }
+    let hundredths = (n + 5_000_000) / 10_000_000
+    let part = hundredths % 100
+    if part == 0 { return "${hundredths / 100} GB" }
+    if part % 10 == 0 { return "${hundredths / 100}.${part / 10} GB" }
+    "${hundredths / 100}.${part / 10}${part % 10} GB"
+}
+
+/// Ranks newline-separated paths, best first, keeping at most `KEEP`.
+pub fn rank(paths: str, text: str, home: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for line in paths.lines() {
+        if line.starts_with("/") { hits.push(Hit { score: score(line, text, home), path: line.clone() }) }
+    }
+    hits.sort_by({ (a: Hit, b: Hit) -> Ordering =>
+        if a.score == b.score { a.path.cmp(b.path) } else { b.score.cmp(a.score) }
+    })
+    hits.truncate(KEEP)
+    hits
+}

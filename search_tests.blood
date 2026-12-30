@@ -1,0 +1,55 @@
+namespace finder.search
+
+test "splits a path into name and folder" {
+    assert name_of("/Users/me/Docs/a.txt") == "a.txt"
+    assert folder_of("/Users/me/Docs/a.txt", "/Users/me") == "~/Docs"
+    assert folder_of("/Users/me/a.txt", "/Users/me") == "~"
+    assert folder_of("/Users/meg/a.txt", "/Users/me") == "/Users/meg"
+    assert folder_of("/a.txt", "/Users/me") == "/"
+}
+
+test "too short queries do not run" {
+    assert query("", false) == .None
+    assert query(" a ", false) == .None
+}
+
+test "every word must match, and short words match at word starts" {
+    assert query("tax 24", false)
+        == .Some("kMDItemFSName == \"*tax*\"cd && kMDItemFSName == \"24*\"cdw")
+    assert query("rent", true)
+        == .Some("(kMDItemFSName == \"*rent*\"cd || kMDItemTextContent == \"rent*\"cdw)")
+    assert query("24", true) == .Some("kMDItemFSName == \"24*\"cdw")
+}
+
+test "typed quotes and stars cannot change the query" {
+    assert query("a\"*b", false) == .Some("kMDItemFSName == \"*a\\\"\\*b*\"cd")
+}
+
+test "ranks exact names first and dependencies last" {
+    let found = "/Users/me/code/node_modules/x/report.pdf\n/Users/me/old-report-2.pdf\n/Users/me/Docs/report.pdf\n/Users/me/reporting.pdf\n"
+    let hits = rank(found, "report", "/Users/me")
+    assert hits.len() == 4
+    assert hits[0].path == "/Users/me/Docs/report.pdf"
+    assert hits[1].path == "/Users/me/reporting.pdf"
+    assert hits[2].path == "/Users/me/old-report-2.pdf"
+    assert hits[3].path == "/Users/me/code/node_modules/x/report.pdf"
+}
+
+test "ignores lines that are not paths and keeps a limit" {
+    let many: str = "warning: something\n"
+    for i in 0..(KEEP + 50) { many.push("/f/report${i}.txt\n") }
+    assert rank(many, "report", "").len() == KEEP
+}
+
+test "your own files come before other people's exact matches" {
+    let hits = rank("/Applications/Python 2.7/Demo/README\n/Users/me/code/README.md\n", "readme", "/Users/me")
+    assert hits[0].path == "/Users/me/code/README.md"
+}
+
+test "writes sizes like Finder" {
+    assert size_text(0) == "0 bytes" && size_text(1) == "1 byte" && size_text(999) == "999 bytes"
+    assert size_text(1012) == "1 KB" && size_text(45_600) == "46 KB"
+    assert size_text(999_999) == "1 MB" && size_text(8_769_371) == "8.8 MB"
+    assert size_text(1_000_000_000) == "1 GB" && size_text(2_340_000_000) == "2.34 GB"
+    assert size_text(1_050_000_000) == "1.05 GB"
+}

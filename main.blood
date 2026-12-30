@@ -1,0 +1,556 @@
+/// Mac Scout: a small window that searches files on this Mac with Spotlight.
+namespace finder
+
+const ROW_H: f32 = 48.0
+/// Height of the search box.
+const BAR_H: f32 = 32.0
+/// Width of the size column.
+const SIZE_W: f32 = 72.0
+const WIDTH: f32 = 720.0
+const HEIGHT: f32 = 548.0
+/// Height of the Mac's title bar, which `ui` draws under: the window buttons sit in it.
+const TITLE_H: f32 = 28.0
+/// Height of everything that isn't the list: the title, search box and footer.
+const CHROME_H: f32 = 120.0
+/// Wait this long after a keystroke before searching.
+const DEBOUNCE_MS: i64 = 120
+/// Rest the pointer this long on a button to see its tooltip.
+const TIP_DELAY_MS: i64 = 500
+/// Stop reading a search after this many bytes of paths, so a vague one can't fill memory.
+const MAX_BYTES: u64 = 8_000_000
+
+/// Something to do outside the UI, which `main` picks up after each turn.
+@derive(Eq, Show) enum Job {
+    None
+    Search { query: str }
+    Cancel
+    Open { path: str }
+    Reveal { path: str }
+    Copy { path: str }
+    /// Opens the Mac's privacy settings.
+    Settings
+}
+
+enum Msg {
+    Start
+    Typed { text: str }
+    Fire { gen: u64 }
+    Tick
+    Move { by: i64 }
+    Press { row: u64, clicks: u32 }
+    Wheel { dy: f32 }
+    Resized { h: f32 }
+    /// Turns searching inside files on or off.
+    Inside
+    /// The pointer moved onto or off the contents button.
+    Hover { over: bool }
+    /// The pointer has rested there long enough to show the tooltip.
+    Tip { gen: u64 }
+    Open
+    Reveal
+    Copy
+    Settings
+    Escape
+}
+
+struct State {
+    home: str = ""
+    text: str = ""
+    /// Whether to match the text inside files as well as their names.
+    inside: bool = false
+    /// Whether the pointer is over the contents button, and whether its tooltip is showing.
+    hover: bool = false
+    tip: bool = false
+    hover_gen: u64 = 0
+    hits: Vec<finder.search.Hit> = []
+    /// How many paths Spotlight found, before ranking kept the best.
+    found: u64 = 0
+    sel: u64 = 0
+    /// How far the list is scrolled, in points.
+    y: f32 = 0.0
+    /// Height of the list on screen, in points.
+    view_h: f32 = 428.0
+    gen: u64 = 0
+    started: bool = false
+    busy: bool = false
+    /// True once the results on screen belong to the text in the field.
+    done: bool = false
+    /// True while macOS may be asking whether this app can see the user's folders.
+    asking: bool = false
+    /// True when macOS refused at least one of them. Spotlight then leaves their files out
+    /// without saying so.
+    blocked: bool = false
+    note: str = ""
+    job: Job = .None
+}
+
+/// Whole rows that fit on screen, for Page Up and Page Down.
+fn page(s: State) -> i64 { std.num.max((s.view_h / ROW_H).to_i64(), 1) }
+
+/// Scrolls to `y`, stopping at both ends.
+fn scroll_to(mut s: State, y: f32) {
+    let most = std.num.max(s.hits.len().to_f32() * ROW_H - s.view_h, 0.0)
+    s.y = std.num.clamp(y, 0.0, most)
+}
+
+/// Scrolls just enough to show the whole selected row.
+fn keep_visible(mut s: State) {
+    let top = s.sel.to_f32() * ROW_H
+    if top < s.y { scroll_to(mut s, top) }
+    if top + ROW_H > s.y + s.view_h { scroll_to(mut s, top + ROW_H - s.view_h) }
+}
+
+/// The rows on screen and where the first one sits, which is above the list's top edge when it
+/// is partly scrolled away.
+fn shown(s: State) -> ui.ListAt {
+    let count = s.hits.len()
+    let first = std.num.min((s.y / ROW_H).to_u64(), count)
+    let end = std.num.min(((s.y + s.view_h) / ROW_H).to_u64() + 1, count)
+    ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - s.y, sticky: .None, count }
+}
+
+fn clear_hits(mut s: State) {
+    s.hits.clear()
+    s.found = 0
+    s.sel = 0
+    s.y = 0.0
+    s.done = false
+}
+
+/// Asks for a new search for the current text, or cancels when it is too short.
+fn request(mut s: State) {
+    match finder.search.query(s.text, s.inside) {
+        .Some(q) => {
+            s.busy = true
+            s.job = .Search { query: q }
+        }
+        .None => {
+            clear_hits(mut s)
+            s.busy = false
+            s.job = .Cancel
+        }
+    }
+}
+
+fn selected(s: State) -> Option<str> {
+    if s.sel < s.hits.len() { .Some(s.hits[s.sel].path.clone()) } else { .None }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Start => {
+            s.started = true
+            cmds.focus(ui.key("window").child("root").child("bar").child("q"))
+        }
+        .Typed { text } => {
+            s.text = move text
+            s.note = ""
+            s.gen += 1
+            s.done = false
+            cmds.after(std.time.millis(DEBOUNCE_MS), .Fire { gen: s.gen })
+        }
+        .Fire { gen } => if gen == s.gen { request(mut s) }
+        .Tick => {}
+        .Move { by } => {
+            if s.hits.is_empty() { return }
+            let last = (s.hits.len() - 1).to_i64()
+            s.sel = std.num.clamp(s.sel.to_i64() + by, 0, last).to_u64()
+            keep_visible(mut s)
+        }
+        .Press { row, clicks } => {
+            if row >= s.hits.len() { return }
+            s.sel = row
+            if clicks == 2 { cmds.send(.Open) }
+        }
+        .Wheel { dy } => scroll_to(mut s, s.y + dy)
+        .Resized { h } => {
+            s.view_h = std.num.max(h - CHROME_H, ROW_H)
+            scroll_to(mut s, s.y)
+        }
+        .Inside => {
+            s.inside = !s.inside
+            s.tip = false
+            s.hover_gen += 1
+            clear_hits(mut s)
+            s.gen += 1
+            request(mut s)
+            cmds.focus(ui.key("window").child("root").child("bar").child("q"))
+        }
+        .Hover { over } => {
+            s.hover = over
+            s.tip = false
+            s.hover_gen += 1
+            if over { cmds.after(std.time.millis(TIP_DELAY_MS), .Tip { gen: s.hover_gen }) }
+        }
+        .Tip { gen } => if gen == s.hover_gen { s.tip = s.hover }
+        .Open => if selected(s) is .Some(path) { s.job = .Open { path } }
+        .Reveal => if selected(s) is .Some(path) { s.job = .Reveal { path } }
+        .Copy => if selected(s) is .Some(path) { s.job = .Copy { path }; s.note = "Path copied" }
+        .Settings => s.job = .Settings
+        .Escape => {
+            if s.text.is_empty() { cmds.quit() } else { cmds.send(.Typed { text: "" }) }
+        }
+    }
+}
+
+/// `text` cut in the middle with an ellipsis so it fits in `max` points.
+fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, max: f32) -> str {
+    if v.measure_text(text, font) <= max { return text.clone() }
+    let lo: u64 = 0
+    let hi: u64 = text.len() / 2
+    let best: str = "…"
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let head = text.floor_char_boundary(mid)
+        let tail = text.floor_char_boundary(text.len() - mid)
+        let cut: str = "${text[0..head]}…${text[tail..text.len()]}"
+        if v.measure_text(cut, font) <= max {
+            best = cut
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    best
+}
+
+fn status(s: State) -> str {
+    if !s.note.is_empty() { return s.note.clone() }
+    if s.busy { return "Searching…" }
+    if !s.done { return "" }
+    if s.found > s.hits.len() { return "Best ${s.hits.len()} of ${s.found}" }
+    if s.found == 1 { "1 result" } else { "${s.found} results" }
+}
+
+/// One keyboard hint in the footer. The keys are symbols, not characters: the font draws `↩` higher
+/// than the letters beside it. `.Cap` centers the text by the height of its capitals.
+fn hint(mut v: ui.View<Msg>, key: str, symbols: [str], letter: str, text: str) {
+    let ink = ui.Theme.dark().muted
+    let text_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ink), text_trim: .Cap
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 1.0 }) { mut v =>
+        for name in symbols { v.system_symbol(name, name, 13.0, 10.0, 0, .Color { color: ink }) }
+        if !letter.is_empty() { v.text("letter", letter, text_st) }
+        v.spacer("gap", .Fixed { pt: 2.0 }, .Fill)
+        v.text("text", text, text_st)
+    }
+    v.spacer("${key}_gap", .Fixed { pt: 12.0 }, .Fill)
+}
+
+/// Turns searching inside files on or off: an outline when off, solid when on.
+fn contents_button(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    let line = ui.Color.over_srgb(t.bg, t.text, 0.28)
+    let base = ui.Style { radius: 6.0, border_w: 1.0, border: .Some(line) }
+    let style = v.style(if s.inside {
+        ui.Style { bg: .Some(line), ..base }
+    } else {
+        ui.Style { hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)), ..base }
+    })
+    let ink = if s.inside { t.text } else { t.muted }
+    v.row("contents", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.system_symbol("icon", "doc.text.magnifyingglass", 16.0, 13.0, 0, .Color { color: ink })
+    }
+    v.on_click(.Inside)
+    let over = s.hover
+    v.on_input() { move e => match e.kind {
+        .Move if !over => .Send(.Hover { over: true })
+        .Leave => .Send(.Hover { over: false })
+        _ => .Pass
+    } }
+    v.describe_switch(s.inside)
+    v.describe_label("Search inside files")
+}
+
+/// The contents button's tooltip, just above it at the window's bottom right.
+fn contents_tip(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    let place = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 36.0 } })
+    let box = v.style(ui.Style {
+        overlay: true, blocks_input: false, radius: 5.0, pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.16)), border_w: 1.0
+        border: .Some(ui.Color.over_srgb(t.bg, t.text, 0.28))
+        shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.4
+    })
+    let text_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    v.col("tips", ui.Box { h: .Fill, align: .End, justify: .End, style: place }) { mut v =>
+        v.row("tip", ui.Box { w: .Hug, style: box }) { mut v =>
+            v.text("label", if s.inside { "Stop searching inside files  ⌘I" } else { "Search inside files  ⌘I" }, text_st)
+        }
+        v.decorative()
+    }
+}
+
+/// One result: icon, name and folder.
+fn result_row(mut v: ui.View<Msg>, s: State, i: u64, width: f32) {
+    let t = ui.Theme.dark()
+    let name_font = ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    let path_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let name_st = v.style(ui.Style { font: name_font })
+    let path_st = v.style(ui.Style { font: path_font, color: .Some(t.muted) })
+    let size_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(t.muted), text_trim: .Cap })
+    let base = ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let style = v.style(if i == s.sel {
+        ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.14)), ..base }
+    } else {
+        ui.Style { hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.05)), ..base }
+    })
+    let path: view str = s.hits[i].path
+    v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 12.0, align: .Center, style }) { mut v =>
+        v.icon("icon", path, ui.Size.new(28.0, 28.0), ui.IconSpec { kind: .File, tint: .Native })
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            let name = fitted(mut v, finder.search.name_of(path).to_owned(), name_font, width - 90.0 - SIZE_W - 12.0)
+            let dir = fitted(mut v, finder.search.folder_of(path, s.home), path_font, width - 90.0 - SIZE_W - 12.0)
+            v.text("name", name, name_st)
+            v.text("dir", dir, path_st)
+        }
+        let size = if s.hits[i].size is .Some(n) { finder.search.size_text(n) } else { "--" }
+        v.text_box("size", size, .Fixed { pt: SIZE_W }, .Hug, size_st)
+    }
+    v.on_input() { move e => match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Press { row: i, clicks })
+        _ => .Pass
+    } }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let width = v.vp().w
+    let path_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let title_bar = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.08)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0) })
+    let field = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0)
+        bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border)
+    })
+    let path_st = v.style(ui.Style { font: path_font, color: .Some(t.muted) })
+    let warn_st = v.style(ui.Style { font: path_font, text_trim: .Cap, color: .Some(ui.Color.from_rgb(0xfbbf24, 1.0)) })
+    let list_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), clip_children: true })
+    let foot_text = v.style(ui.Style { font: path_font, color: .Some(t.muted), text_trim: .Cap })
+    let foot_st = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: 7.0, right: 16.0, bottom: 7.0 } })
+
+    v.stack("window", ui.Box.fill()) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            v.key(.Enter, ui.Mods {}, .Open)
+            v.key(.Enter, ui.Mods { cmd: true }, .Reveal)
+            v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Copy)
+            v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Inside)
+            v.key(.Escape, ui.Mods {}, .Escape)
+
+            v.row("title", ui.Box { h: .Fixed { pt: TITLE_H }, align: .Center, justify: .Center, style: title_bar }) { mut v =>
+                v.text("name", "Mac Scout", title_st)
+            }
+
+            v.row("bar", ui.Box { gap: 12.0, align: .Center, style: bar }) { mut v =>
+                v.field("q", "Search files", s.text, ui.FieldSpec { h: .Fixed { pt: BAR_H }, style: field }) {
+                    move text => .Typed { text }
+                }
+                v.on_key(.Down, ui.Mods {}, .Move { by: 1 })
+                v.on_key(.Up, ui.Mods {}, .Move { by: -1 })
+                v.on_key(.PageDown, ui.Mods {}, .Move { by: page(s) })
+                v.on_key(.PageUp, ui.Mods {}, .Move { by: -page(s) })
+            }
+
+            v.col("list", ui.Box { h: .Fill, style: list_st }) { mut v =>
+                if s.hits.is_empty() {
+                    let line = if s.done && !s.busy { "Nothing found" }
+                        else if s.text.trim().len() < finder.search.MIN_QUERY { "Type at least two letters" }
+                        else { "" }
+                    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("line", line, path_st)
+                    }
+                }
+                let at = shown(s)
+                v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                    for i in at.first..at.end { result_row(mut v, s, i, width) }
+                }
+            }
+            // `on_input` works only after its container has closed.
+            v.on_input() { move e => match e.kind {
+                .Wheel { dy, .. } => .Send(.Wheel { dy })
+                _ => .Pass
+            } }
+
+            v.row("foot", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: foot_st }) { mut v =>
+                v.text("status", status(s), foot_text)
+                if s.blocked {
+                    v.spacer("gap", .Fixed { pt: 10.0 }, .Fill)
+                    v.text("blocked", "Some folders are blocked. Allow…", warn_st)
+                    v.on_click(.Settings)
+                }
+                v.space()
+                // The blocked notice needs the room in a narrow window.
+                if !s.blocked || width >= 700.0 {
+                    hint(mut v, "open", ["return"], "", "Open")
+                    hint(mut v, "reveal", ["command", "return"], "", "Show in Finder")
+                    hint(mut v, "copy", ["shift", "command"], "C", "Copy path")
+                }
+                    contents_button(mut v, s)
+            }
+        }
+        if s.tip { contents_tip(mut v, s) }
+    }
+}
+
+/// Starts Spotlight's command-line search. The query is one argument, so no shell reads it.
+fn start(query: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/mdfind")
+    cmd.args.push(query.clone())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+/// Lists the folders macOS protects, which makes it ask the user for access the first time. It runs
+/// as a child so the window stays live while the question is up; macOS counts it as this app.
+fn ask_access(home: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/ls")
+    for name in ["Desktop", "Documents", "Downloads"] { cmd.args.push("${home}/${name}") }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+/// Puts `next` in `slot`, stopping the search that was there.
+fn swap(mut slot: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    if move old is .Some(c) { c.abort() }
+}
+
+/// Reads what the search has written so far without waiting. True when it has finished.
+fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    while into.len() < MAX_BYTES {
+        let n = child.read_stdout_within(mut into, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            _ => ?
+        }
+        if n == 0 { return true }
+    }
+    true
+}
+
+/// Turns finished output into ranked results.
+fn finish(mut s: State, out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(out.view_of())
+    clear_hits(mut s)
+    s.found = std.bytes.count_byte(out.view_of(), '\n')
+    s.hits = finder.search.rank(text, s.text, s.home)
+    for hit in mut s.hits {
+        // A file can vanish between the search and here; it then shows no size.
+        hit.size = match try std.sys.Fs.lstat(hit.path) {
+            .Ok(st) if st.kind is .File => .Some(st.len)
+            _ => .None
+        }
+    }
+    s.busy = false
+    s.done = true
+}
+
+/// Searches for the text in the field and waits for the answer.
+fn search_now(mut s: State) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(query) = finder.search.query(s.text, s.inside) else { return }
+    let out = std.bytes.Bytes.new()
+    try {
+        let child = start(query)?
+        while (child.read_stdout_some(mut out) ?? 0) > 0 {}
+        child.abort()
+        finish(mut s, out)
+    } catch { std.sys.IoError { .. } => s.note = "Could not start Spotlight" }
+}
+
+/// Runs a short helper program, reporting a failure in the footer.
+fn helper(mut s: State, program: str, move args: Vec<str>, input: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    // An app opened from Finder has no locale, and `pbcopy` would then garble accents.
+    cmd.env = .Some(["LC_CTYPE=UTF-8", "PATH=/usr/bin:/bin"])
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+        // A failed write means the helper already exited, and its exit status says why.
+        child.write_all(input) catch { std.sys.IoError { .. } => s.note = "${program} stopped early" }
+        child.close_stdin()
+        if child.wait()? != (.Code { code: 0 }) { s.note = "${program} could not do that" }
+    } catch { std.sys.IoError { .. } => s.note = "Could not run ${program}" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = State { home: std.sys.Env.var("HOME") ?? "" }
+        // For screenshots: open with the results of this search already on screen.
+        if std.sys.Env.var("MAC_SCOUT_QUERY") is .Some(q) { s.text = q; search_now(mut s) }
+        let child: Option<std.sys.IoChild> = .None
+        let out = std.bytes.Bytes.new()
+        let access: Option<std.sys.IoChild> = .None
+        match try ask_access(s.home) {
+            .Ok(c) => { swap(mut access, .Some(c)); s.asking = true }
+            .Err(_) => s.blocked = true
+        }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(WIDTH, HEIGHT), min: .Some(ui.Size.new(520.0, 300.0)) }
+            capacity: 1024
+        }
+        while r.next(mut s, { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Mac Scout", spec)
+            sh.on_change({ info => .Resized { h: info.h } })
+            if !s.started { sh.at("start", 0, .Start) }
+            if s.busy || s.asking { sh.every("poll", std.time.millis(25), .Tick) }
+        }, { _id, s, mut v => draw(s, mut v) }, on) {
+            let job = std.mem.replace(mut s.job, .None)
+            let changed = !(job is .None)
+            match move job {
+                .None => {}
+                .Search { query } => {
+                    swap(mut child, .None)
+                    out.clear()
+                    match try start(query) {
+                        .Ok(c) => swap(mut child, .Some(c))
+                        .Err(_) => { s.busy = false; s.note = "Could not start Spotlight" }
+                    }
+                }
+                .Cancel => swap(mut child, .None)
+                .Open { path } => helper(mut s, "/usr/bin/open", [path], "")
+                .Reveal { path } => helper(mut s, "/usr/bin/open", ["-R", path], "")
+                .Settings => helper(
+                    mut s, "/usr/bin/open",
+                    ["x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"], "",
+                )
+                .Copy { path } => helper(mut s, "/usr/bin/pbcopy", [], path)
+            }
+            let asked = std.mem.take(mut access)
+            if move asked is .Some(c) {
+                match c.try_wait() ?? .Some(.Unknown) {
+                    .Some(exit) => {
+                        c.abort()
+                        s.asking = false
+                        s.blocked = exit != (.Code { code: 0 })
+                        // Search again: files in those folders can show up now.
+                        if !s.text.is_empty() { request(mut s) }
+                        changed = true
+                    }
+                    .None => swap(mut access, .Some(c))
+                }
+            }
+            let running = std.mem.take(mut child)
+            if move running is .Some(c) {
+                if drain(mut c, mut out) ?? true {
+                    c.abort()
+                    finish(mut s, out)
+                    changed = true
+                } else {
+                    swap(mut child, .Some(c))
+                }
+            }
+            if changed { r.invalidate_all(); r.wake_now() }
+        }
+        if move child is .Some(c) { c.abort() }
+        if move access is .Some(c) { c.abort() }
+        0
+    }
+}
